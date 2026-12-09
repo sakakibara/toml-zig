@@ -1,11 +1,8 @@
 name: ci
 
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
+on: pull_request
+
+permissions: {}
 
 # Cancel any in-flight runs for the same ref when a new commit lands.
 concurrency:
@@ -17,11 +14,27 @@ env:
   TOML_TEST_VERSION: "v2.2.0"
 
 jobs:
+  # Proves the run tests the PR head's own tree: a PR behind its base fails here.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {fetch-depth: 2}
+      - shell: bash
+        env: {HEAD_SHA: "${{ github.event.pull_request.head.sha }}"}
+        run: |
+          h=$(git rev-parse --verify -q "$HEAD_SHA^{tree}") && [ "$(git rev-parse 'HEAD^{tree}')" = "$h" ] ||
+            { echo "the tested merge differs from the PR head: update the branch"; exit 1; }
+
   # Native build + full test + spec conformance suite.
   test:
     name: test (${{ matrix.os }})
+    needs: [gate]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    permissions: {contents: read}
     strategy:
       fail-fast: false
       matrix:
@@ -31,7 +44,7 @@ jobs:
           - macos-latest           # aarch64-macos
           - windows-latest         # x86_64-windows
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: install zig (unix)
         if: runner.os != 'Windows'
@@ -59,7 +72,7 @@ jobs:
           Expand-Archive -LiteralPath zig.zip -DestinationPath $dst
           "$dst\zig-x86_64-windows-$env:ZIG_VERSION" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
-      - uses: actions/cache@v5
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .zig-cache
           key: zig-cache-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
@@ -124,8 +137,10 @@ jobs:
   # platforms.
   cross-compile:
     name: cross (${{ matrix.target }})
+    needs: [gate]
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions: {contents: read}
     strategy:
       fail-fast: false
       matrix:
@@ -139,7 +154,7 @@ jobs:
           - riscv64-linux-gnu     # 64-bit little-endian (RISC-V)
           - wasm32-wasi           # 32-bit wasm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: install zig
         shell: bash
         run: |
@@ -147,7 +162,7 @@ jobs:
           mkdir -p "$HOME/zig"
           curl -fsSL "$url" | tar -xJ -C "$HOME/zig"
           echo "$HOME/zig/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
-      - uses: actions/cache@v5
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .zig-cache
           key: zig-cache-cross-${{ matrix.target }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
@@ -161,10 +176,12 @@ jobs:
   # bounds. 200k iterations flushes low-effort bugs in ~1 minute on CI.
   fuzz:
     name: fuzz
+    needs: [gate]
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions: {contents: read}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: install zig
         shell: bash
         run: |
@@ -172,7 +189,7 @@ jobs:
           mkdir -p "$HOME/zig"
           curl -fsSL "$url" | tar -xJ -C "$HOME/zig"
           echo "$HOME/zig/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
-      - uses: actions/cache@v5
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .zig-cache
           key: zig-cache-fuzz-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
@@ -185,10 +202,12 @@ jobs:
   # the numbers are reported, not compared.
   bench:
     name: bench
+    needs: [gate]
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions: {contents: read}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: install zig
         shell: bash
         run: |
@@ -196,7 +215,7 @@ jobs:
           mkdir -p "$HOME/zig"
           curl -fsSL "$url" | tar -xJ -C "$HOME/zig"
           echo "$HOME/zig/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
-      - uses: actions/cache@v5
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .zig-cache
           key: zig-cache-bench-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
@@ -204,3 +223,18 @@ jobs:
             zig-cache-bench-${{ env.ZIG_VERSION }}-
       - name: bench
         run: zig build bench
+
+  ci-ok:
+    if: always()
+    needs: [gate, test, cross-compile, fuzz, bench]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {actions: read}
+    steps:
+      - shell: bash
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          set -o pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" --paginate --jq '.jobs[]' \
+            | jq -rs '[.[] | select(.name != "ci-ok")] | group_by(.name) | map(max_by(.run_attempt).conclusion) | unique[]' > c
+          [ "$(cat c)" = success ] || { echo "jobs ended:"; cat c; exit 1; }
