@@ -1257,10 +1257,7 @@ fn renderHeaderSegments(arena: Allocator, segments: []const []const u8) Error![]
     defer aw.deinit();
     for (segments, 0..) |segment, i| {
         if (i > 0) aw.writer.writeByte('.') catch return error.WriteFailed;
-        encoder.writeKey(&aw.writer, segment) catch |e| switch (e) {
-            error.WriteFailed => return error.WriteFailed,
-            else => unreachable,
-        };
+        try encoder.writeKey(&aw.writer, segment);
     }
     return arena.dupe(u8, aw.written());
 }
@@ -1271,10 +1268,7 @@ fn renderHeaderSegments(arena: Allocator, segments: []const []const u8) Error![]
 fn encodeKey(arena: Allocator, key: []const u8) Error![]const u8 {
     var aw: Io.Writer.Allocating = .init(arena);
     defer aw.deinit();
-    encoder.writeKey(&aw.writer, key) catch |e| switch (e) {
-        error.WriteFailed => return error.WriteFailed,
-        else => unreachable,
-    };
+    try encoder.writeKey(&aw.writer, key);
     return arena.dupe(u8, aw.written());
 }
 

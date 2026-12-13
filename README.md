@@ -419,6 +419,8 @@ to 100 diagnostics per parse. Set it to `null` for single-error mode
 | `decode(T, arena, value, options)` | Decode an existing `Value` into `T`. |
 | `encode(w, value, options)` | Emit canonical TOML to `*std.Io.Writer` (`options.sort_keys` to sort keys). |
 | `encodeTyped(w, value, arena, options)` | Emit TOML from a typed Zig struct, consulting `toml_*` annotations. |
+| `encodeKey(w, path, options)` | Write one key path (segments bare or quoted) to `*std.Io.Writer`. |
+| `encodeInline(w, value, options)` | Write one value in inline form (inline tables and arrays; `options.sort_keys` sorts every depth). |
 | `Document.parse(arena, src, options)` | Lossless parse for the document model. |
 | `Document.empty(arena, options)` | Bootstrap a document with no source bytes. |
 | `DateTime.parse(literal)` | Parse a single date/time/datetime literal. |
