@@ -6,6 +6,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `encode` wrote a string of 60 or more bytes holding a newline and DEL
+  (0x7F) as a multiline string with a raw DEL, which TOML forbids and
+  `parse` rejected; DEL is now escaped as `\u007F`.
+- `encode` wrote a run of four or more `"` in a multiline string with
+  three of them raw in a row, which closed the string early, so `parse`
+  rejected the output; every third quote in a run is now escaped.
+
 ## [0.7.0] - 2026-11-05
 
 ### Changed
