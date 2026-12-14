@@ -25,6 +25,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   contains a dot, such as `x = { a.b = 1, "a.b" = 2 }`, now parses as
   the two keys it holds instead of failing with `cannot redefine inline
   key`, in `parse` and in the streaming reader alike.
+- `Document` edits to a document whose lines end with CRLF now write
+  CRLF on every line they add (a new key, a new table and its blank
+  line, a comment, a newline added after a final line that had none)
+  and keep CRLF on a line whose trailing comment they set or remove.
+  An LF or empty document still gets LF.
 
 ## [0.7.0] - 2026-11-05
 
