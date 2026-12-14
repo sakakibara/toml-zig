@@ -162,6 +162,10 @@ const InlineEntry = struct {
     /// Bytes between key and value: `=` plus its surrounding spaces.
     sep: []const u8,
 
+    /// Blanks a setter was given before an inline-table value; they
+    /// belong to the value and go when it is replaced.
+    lead: []const u8 = "",
+
     value: InlineValue,
 
     /// Bytes after the value, including the trailing comma (or none
@@ -370,17 +374,14 @@ pub const Document = struct {
         const before = old.raw[0..old.value_offset];
         const after = old.raw[old.value_offset + old.value_len ..];
         const new_raw = try std.mem.concat(self.arena, u8, &.{ before, raw_value, after });
-        const inline_layout: ?*InlineTableLayout = if (raw_value.len > 0 and raw_value[0] == '{')
-            try parseInlineLayout(self.arena, raw_value, 0)
-        else
-            null;
+        const found = try layoutOf(self.arena, raw_value);
         self.items.items[idx] = .{ .kv = .{
             .raw = new_raw,
             .full_path = old.full_path,
             .full_path_segments = old.full_path_segments,
             .value_offset = old.value_offset,
             .value_len = raw_value.len,
-            .inline_layout = inline_layout,
+            .inline_layout = found.layout,
         } };
         // Keep the cached value tree in sync so get/getT/has see the edit.
         // On a reparse failure, roll the item back so a failed edit leaves
@@ -490,12 +491,14 @@ pub const Document = struct {
             // Append new kv right after the section's last item.
             const fmt = try formatKvLine(self.arena, leaf, raw_value, self.newline());
             const full_segments = try dupeSegments(self.arena, segments);
+            const found = try layoutOf(self.arena, raw_value);
             const new_item: Item = .{ .kv = .{
                 .raw = fmt.line,
                 .full_path = try std.mem.join(self.arena, ".", full_segments),
                 .full_path_segments = full_segments,
                 .value_offset = fmt.value_offset,
                 .value_len = raw_value.len,
+                .inline_layout = found.layout,
             } };
             try self.items.insert(self.arena, after_idx + 1, new_item);
             self.shiftIndices(after_idx + 1, 1);
@@ -505,12 +508,14 @@ pub const Document = struct {
             // Root-level key but the document has no root content yet -- just append.
             const fmt = try formatKvLine(self.arena, leaf, raw_value, self.newline());
             const full_segments = try dupeSegments(self.arena, segments);
+            const found = try layoutOf(self.arena, raw_value);
             const new_item: Item = .{ .kv = .{
                 .raw = fmt.line,
                 .full_path = try std.mem.join(self.arena, ".", full_segments),
                 .full_path_segments = full_segments,
                 .value_offset = fmt.value_offset,
                 .value_len = raw_value.len,
+                .inline_layout = found.layout,
             } };
             try self.items.append(self.arena, new_item);
             try self.kv_index.put(self.arena, new_item.kv.full_path, self.items.items.len - 1);
@@ -528,6 +533,7 @@ pub const Document = struct {
                 .full_path_segments = full_segments,
                 .value_offset = key_raw.len + " = ".len,
                 .value_len = raw_value.len,
+                .inline_layout = (try layoutOf(self.arena, raw_value)).layout,
             } };
             try self.items.insert(self.arena, point.after_idx + 1, new_item);
             try self.rebuildIndices();
@@ -774,6 +780,7 @@ pub const Document = struct {
             .full_path_segments = old.full_path_segments,
             .value_offset = old.value_offset,
             .value_len = old.value_len,
+            .inline_layout = old.inline_layout,
         } };
         self.refreshParsed() catch |e| {
             self.items.items[idx] = old_item;
@@ -857,6 +864,7 @@ pub const Document = struct {
                 .full_path_segments = k.full_path_segments,
                 .value_offset = k.value_offset,
                 .value_len = k.value_len,
+                .inline_layout = k.inline_layout,
             } },
         }
     }
@@ -982,12 +990,14 @@ pub const Document = struct {
         const new_value_bytes = try self.arena.dupe(u8, aw.written());
 
         const kv = self.items.items[idx].kv;
-        const before = kv.raw[0..kv.value_offset];
+        const value = kv.raw[kv.value_offset .. kv.value_offset + kv.value_len];
+        const lead = value.len - std.mem.trimStart(u8, value, " \t").len;
+        const before = kv.raw[0 .. kv.value_offset + lead];
         const after = kv.raw[kv.value_offset + kv.value_len ..];
         const new_raw = try std.mem.concat(self.arena, u8, &.{ before, new_value_bytes, after });
 
         self.items.items[idx].kv.raw = new_raw;
-        self.items.items[idx].kv.value_len = new_value_bytes.len;
+        self.items.items[idx].kv.value_len = lead + new_value_bytes.len;
         // inline_layout pointer stays the same -- it was mutated in place.
     }
 
@@ -1186,7 +1196,9 @@ fn setInLayout(arena: Allocator, layout: *InlineTableLayout, segments: []const [
         if (!entryLeadsTo(entry.*, segments)) continue;
         const tail = segments[entry.path.len..];
         if (tail.len == 0) {
-            entry.value = .{ .raw = try arena.dupe(u8, raw_value) };
+            const v = try inlineValueOf(arena, raw_value);
+            entry.lead = v.lead;
+            entry.value = v.value;
         } else {
             switch (entry.value) {
                 .inline_table => |inner| try setInLayout(arena, inner, tail, raw_value),
@@ -1224,11 +1236,13 @@ fn appendInlineEntry(arena: Allocator, layout: *InlineTableLayout, segments: []c
         if (!open_has_space) {
             layout.open = try arena.dupe(u8, "{ ");
         }
+        const v = try inlineValueOf(arena, raw_value);
         try layout.entries.append(arena, .{
             .key_raw = key_raw,
             .path = path,
             .sep = try arena.dupe(u8, " = "),
-            .value = .{ .raw = try arena.dupe(u8, raw_value) },
+            .lead = v.lead,
+            .value = v.value,
             .trailing = try arena.dupe(u8, " "),
         });
         return;
@@ -1268,12 +1282,14 @@ fn appendInlineEntry(arena: Allocator, layout: *InlineTableLayout, segments: []c
         const head = if (eol) |e| last.trailing[0..e] else last.trailing;
         const line_end = if (eol) |e| last.trailing[e .. nl.? + 1] else "\n";
         const sep = try arena.dupe(u8, last.sep);
+        const v = try inlineValueOf(arena, raw_value);
         last.trailing = try std.mem.concat(arena, u8, &.{ comma, head, line_end, wsTail(inter_pattern) });
         try layout.entries.append(arena, .{
             .key_raw = key_raw,
             .path = path,
             .sep = sep,
-            .value = .{ .raw = try arena.dupe(u8, raw_value) },
+            .lead = v.lead,
+            .value = v.value,
             .trailing = new_entry_trailing,
         });
         return;
@@ -1297,11 +1313,13 @@ fn appendInlineEntry(arena: Allocator, layout: *InlineTableLayout, segments: []c
     // Patch old last entry to use the inter-entry pattern.
     last.trailing = inter_pattern;
 
+    const v = try inlineValueOf(arena, raw_value);
     try layout.entries.append(arena, .{
         .key_raw = key_raw,
         .path = path,
         .sep = try arena.dupe(u8, last.sep),
-        .value = .{ .raw = try arena.dupe(u8, raw_value) },
+        .lead = v.lead,
+        .value = v.value,
         .trailing = new_entry_trailing,
     });
 }
@@ -1395,6 +1413,7 @@ fn writeLayout(layout: *const InlineTableLayout, w: *std.Io.Writer) std.Io.Write
     for (layout.entries.items) |entry| {
         try w.writeAll(entry.key_raw);
         try w.writeAll(entry.sep);
+        try w.writeAll(entry.lead);
         switch (entry.value) {
             .raw => |bytes| try w.writeAll(bytes),
             .inline_table => |nested| try writeLayout(nested, w),
@@ -1709,6 +1728,31 @@ fn scanBalanced(src: []const u8, pos: usize, open: u8, close: u8) usize {
         }
     }
     return i;
+}
+
+const ValueLayout = struct {
+    /// Blanks before the inline table's `{`.
+    lead: usize = 0,
+    layout: ?*InlineTableLayout = null,
+};
+
+/// The layout of `raw_value` when it is an inline table, after any
+/// leading blanks.
+fn layoutOf(arena: Allocator, raw_value: []const u8) Error!ValueLayout {
+    const lead = raw_value.len - std.mem.trimStart(u8, raw_value, " \t").len;
+    if (lead == raw_value.len or raw_value[lead] != '{') return .{};
+    return .{ .lead = lead, .layout = try parseInlineLayout(arena, raw_value[lead..], 0) };
+}
+
+/// `raw_value` as an inline-table entry's value: its layout and leading
+/// blanks when it is an inline table, else its bytes.
+fn inlineValueOf(arena: Allocator, raw_value: []const u8) Error!struct { lead: []const u8 = "", value: InlineValue } {
+    const found = try layoutOf(arena, raw_value);
+    if (found.layout) |inner| return .{
+        .lead = try arena.dupe(u8, raw_value[0..found.lead]),
+        .value = .{ .inline_table = inner },
+    };
+    return .{ .value = .{ .raw = try arena.dupe(u8, raw_value) } };
 }
 
 /// Nesting ceiling for the document-model inline-table layout parser,
@@ -2576,6 +2620,88 @@ test "document: append after a commented last inline entry keeps its comment" {
     const out = aw.written();
     try testing.expectEqualStrings("q = {\n  a = 1, # note\n  b = 2\n}\n", out);
     try testing.expectEqual(@as(i64, 2), doc.get("q.b").?.integer);
+}
+
+test "document: a key under an inline table survives the edits before it" {
+    const Step = *const fn (*Document) anyerror!void;
+    const Case = struct { src: []const u8, step: Step, path: []const u8 = "t.y", want: []const u8 };
+    const cases = [_]Case{
+        .{ .src = "", .step = struct {
+            fn f(d: *Document) anyerror!void {
+                try d.setLiteral("t", "{ x = 1 }");
+            }
+        }.f, .want = "t = { x = 1, y = 2 }\n" },
+        .{ .src = "[s]\na = 1\n", .step = struct {
+            fn f(d: *Document) anyerror!void {
+                try d.setLiteral("s.t", "{ x = 1 }");
+            }
+        }.f, .path = "s.t.y", .want = "[s]\na = 1\nt = { x = 1, y = 2 }\n" },
+        .{ .src = "t = { x = 1 }\n", .step = struct {
+            fn f(d: *Document) anyerror!void {
+                try d.setTrailingComment("t", "c");
+            }
+        }.f, .want = "t = { x = 1, y = 2 }  # c\n" },
+        .{ .src = "t = { x = 1 }", .step = struct {
+            fn f(d: *Document) anyerror!void {
+                try d.setLiteral("u", "3");
+            }
+        }.f, .want = "t = { x = 1, y = 2 }\nu = 3\n" },
+        .{ .src = "", .step = struct {
+            fn f(d: *Document) anyerror!void {
+                try d.setLiteral("t", " { x = 1 }");
+            }
+        }.f, .want = "t =  { x = 1, y = 2 }\n" },
+        .{ .src = "", .step = struct {
+            fn f(d: *Document) anyerror!void {
+                try d.setLiteral("t", "{ a.b = 1 }");
+            }
+        }.f, .path = "t.a.y", .want = "t = { a.b = 1, a.y = 2 }\n" },
+        .{ .src = "x = { t = 1 }\n", .step = struct {
+            fn f(d: *Document) anyerror!void {
+                try d.setLiteral("x.t", "{ x = 1 }");
+            }
+        }.f, .path = "x.t.y", .want = "x = { t = { x = 1, y = 2 } }\n" },
+        .{ .src = "x = {}\n", .step = struct {
+            fn f(d: *Document) anyerror!void {
+                try d.setLiteral("x.t", " { x = 1 }");
+            }
+        }.f, .path = "x.t.y", .want = "x = { t =  { x = 1, y = 2 } }\n" },
+        .{ .src = "x = { a = 1 }\n", .step = struct {
+            fn f(d: *Document) anyerror!void {
+                try d.setLiteral("x.t", "{ x = 1, z = 3 }");
+                try d.remove("x.t.z");
+            }
+        }.f, .path = "x.t.y", .want = "x = { a = 1, t = { x = 1, y = 2 } }\n" },
+        .{ .src = "server.host = \"a\"\n", .step = struct {
+            fn f(d: *Document) anyerror!void {
+                try d.setLiteral("server.t", " { x = 1 }");
+            }
+        }.f, .path = "server.t.y", .want = "server.host = \"a\"\nserver.t =  { x = 1, y = 2 }\n" },
+        .{ .src = "t = { x = 1 }\n", .step = struct {
+            fn f(d: *Document) anyerror!void {
+                try d.setLiteral("t", " { x = 1 }");
+                try d.setLiteral("t.y", "2");
+                try d.setLiteral("t", "{ x = 1 }");
+            }
+        }.f, .want = "t = { x = 1, y = 2 }\n" },
+        .{ .src = "x = {}\n", .step = struct {
+            fn f(d: *Document) anyerror!void {
+                try d.setLiteral("x.t", " { x = 1 }");
+                try d.setLiteral("x.t", "{ x = 1 }");
+            }
+        }.f, .path = "x.t.y", .want = "x = { t = { x = 1, y = 2 } }\n" },
+    };
+    for (cases) |c| {
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var doc = try Document.parse(arena.allocator(), c.src, .{});
+        try c.step(&doc);
+        try doc.set(c.path, 2);
+        var aw: Io.Writer.Allocating = .init(arena.allocator());
+        defer aw.deinit();
+        try doc.emit(&aw.writer);
+        try testing.expectEqualStrings(c.want, aw.written());
+    }
 }
 
 test "document: moveSection swaps section order" {

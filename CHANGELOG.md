@@ -40,6 +40,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   now parse, and `set` and `remove` reach the keys those dotted keys
   name. An invalid document holding such a key still fails with
   `InvalidValue`.
+- A `Document` setter under an inline table refused the edit with
+  `TomlParseError` when that table's line had been added by a setter,
+  or edited by `setTrailingComment` or by an insert that ended it with
+  a line break, and when the table was written inside another inline
+  table or after leading blanks; it now adds the key inside the inline
+  table.
 
 ## [0.7.0] - 2026-11-05
 
