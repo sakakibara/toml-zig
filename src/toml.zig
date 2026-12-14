@@ -97,6 +97,8 @@ pub const EncodeError = encoder_mod.EncodeError;
 pub const EncodeOptions = encoder_mod.EncodeOptions;
 pub const encode = encoder_mod.encode;
 pub const encodeTyped = encoder_mod.encodeTyped;
+pub const encodeKey = encoder_mod.encodeKey;
+pub const encodeInline = encoder_mod.encodeInline;
 
 pub const DecodeError = decode_mod.DecodeError;
 /// Decode a `Value` tree into an instance of `T`.

@@ -6,6 +6,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `encodeKey(w, path, options)` writes one key path, quoting only the
+  segments that need it.
+- `encodeInline(w, value, options)` writes one value in inline form;
+  `options.sort_keys` sorts keys at every depth.
+
 ### Fixed
 
 - `encode` wrote a string of 60 or more bytes holding a newline and DEL

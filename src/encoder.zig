@@ -396,7 +396,7 @@ fn writeTypedValue(comptime T: type, value: T, w: *std.Io.Writer, arena: std.mem
         const hooked = T.toToml(value, arena) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
-        return writeValue(w, hooked, 0);
+        return writeValue(w, hooked, 0, false);
     }
     return switch (@typeInfo(T)) {
         .bool => w.writeAll(if (value) "true" else "false"),
@@ -463,7 +463,7 @@ fn encodeTable(
         }
         try writeKey(w, keys[i]);
         try w.writeAll(" = ");
-        try writeValue(w, val, depth);
+        try writeValue(w, val, depth, false);
         try w.writeByte('\n');
         has_any_kv = true;
     }
@@ -509,7 +509,7 @@ fn isArrayOfTables(arr: ArrayList(Value)) bool {
     return true;
 }
 
-fn writePath(w: *Io.Writer, parts: []const []const u8) EncodeError!void {
+fn writePath(w: *Io.Writer, parts: []const []const u8) Io.Writer.Error!void {
     for (parts, 0..) |part, i| {
         if (i > 0) try w.writeByte('.');
         try writeKey(w, part);
@@ -519,7 +519,7 @@ fn writePath(w: *Io.Writer, parts: []const []const u8) EncodeError!void {
 /// Write a single key segment to `w`: bare when it is a valid bare key,
 /// otherwise as a single-line basic-quoted string. TOML keys may not use
 /// multiline string syntax, so the multiline path is bypassed unconditionally.
-pub fn writeKey(w: *Io.Writer, k: []const u8) EncodeError!void {
+pub fn writeKey(w: *Io.Writer, k: []const u8) Io.Writer.Error!void {
     if (isBareKey(k)) {
         try w.writeAll(k);
         return;
@@ -543,10 +543,28 @@ fn isBareKey(k: []const u8) bool {
 /// `w`. Used by the document model when inserting or replacing a typed
 /// value via canonical formatting.
 pub fn writeInlineValue(w: *Io.Writer, val: Value) EncodeError!void {
-    return writeValue(w, val, 0);
+    return writeValue(w, val, 0, false);
 }
 
-fn writeValue(w: *Io.Writer, val: Value, depth: usize) EncodeError!void {
+/// Write one key path to `w`: segments joined by `.`, each bare when it is a
+/// valid bare key and single-line basic-quoted otherwise. Asserts
+/// `path.len > 0`. Segments must be valid UTF-8. No field of `options`
+/// affects keys.
+pub fn encodeKey(w: *Io.Writer, path: []const []const u8, options: EncodeOptions) Io.Writer.Error!void {
+    _ = options;
+    std.debug.assert(path.len > 0);
+    try writePath(w, path);
+}
+
+/// Write `value` to `w` as a TOML inline value: scalars as `encode` writes
+/// them, arrays as `[a, b]`, tables as `{ k = v, ... }` at every depth. With
+/// `options.sort_keys`, keys are in ascending byte-lexicographic order at
+/// every depth; otherwise insertion order. Strings must be valid UTF-8.
+pub fn encodeInline(w: *Io.Writer, value: Value, options: EncodeOptions) EncodeError!void {
+    return writeValue(w, value, 0, options.sort_keys);
+}
+
+fn writeValue(w: *Io.Writer, val: Value, depth: usize, sort: bool) EncodeError!void {
     if (depth > max_encode_depth) return error.NestingTooDeep;
     switch (val) {
         .string => |s| try writeQuotedString(w, s),
@@ -556,30 +574,30 @@ fn writeValue(w: *Io.Writer, val: Value, depth: usize) EncodeError!void {
         .datetime => |d| try writeDateTime(w, d),
         .date => |d| try w.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ d.year, d.month, d.day }),
         .time => |t| try writeTime(w, t),
-        .array => |arr| try writeArrayValue(w, arr, depth),
-        .table => |tbl| try writeInlineTable(w, tbl, depth),
+        .array => |arr| try writeArrayValue(w, arr, depth, sort),
+        .table => |tbl| try writeInlineTable(w, tbl, depth, sort),
     }
 }
 
-fn writeArrayValue(w: *Io.Writer, arr: ArrayList(Value), depth: usize) EncodeError!void {
+fn writeArrayValue(w: *Io.Writer, arr: ArrayList(Value), depth: usize, sort: bool) EncodeError!void {
     try w.writeByte('[');
     for (arr.items, 0..) |item, i| {
         if (i > 0) try w.writeAll(", ");
-        try writeValue(w, item, depth + 1);
+        try writeValue(w, item, depth + 1, sort);
     }
     try w.writeByte(']');
 }
 
-fn writeInlineTable(w: *Io.Writer, tbl: StringArrayHashMap(Value), depth: usize) EncodeError!void {
+fn writeInlineTable(w: *Io.Writer, tbl: StringArrayHashMap(Value), depth: usize, sort: bool) EncodeError!void {
     try w.writeAll("{ ");
-    var it = tbl.iterator();
+    var cur: KeyCursor = .{ .tbl = tbl, .sort = sort };
     var first = true;
-    while (it.next()) |entry| {
+    while (cur.next()) |i| {
         if (!first) try w.writeAll(", ");
         first = false;
-        try writeKey(w, entry.key_ptr.*);
+        try writeKey(w, tbl.keys()[i]);
         try w.writeAll(" = ");
-        try writeValue(w, entry.value_ptr.*, depth + 1);
+        try writeValue(w, tbl.values()[i], depth + 1, sort);
     }
     try w.writeAll(" }");
 }
@@ -613,7 +631,7 @@ fn scanQuotedStringPlain(bytes: []const u8) usize {
     return i;
 }
 
-fn writeSingleLineBasicString(w: *Io.Writer, s: []const u8) EncodeError!void {
+fn writeSingleLineBasicString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
     try w.writeByte('"');
     var i: usize = 0;
     while (i < s.len) {
@@ -2045,4 +2063,82 @@ test "sort_keys: typed sub-tables sorted after scalars, by renamed key" {
         \\yy = 10
         \\
     , aw.written());
+}
+
+fn encodeInlineAlloc(a: Allocator, src: []const u8, options: EncodeOptions) ![]u8 {
+    const root = try parser.parse(a, src, .{});
+    var aw: Io.Writer.Allocating = .init(a);
+    try encodeInline(&aw.writer, root.table.get("t").?, options);
+    return aw.written();
+}
+
+test "encodeKey quotes only segments that need it" {
+    const cases = [_]struct { path: []const []const u8, want: []const u8 }{
+        .{ .path = &.{ "target", "set", "com.apple.swipescrolldirection" }, .want = "target.set.\"com.apple.swipescrolldirection\"" },
+        .{ .path = &.{"a b"}, .want = "\"a b\"" },
+        .{ .path = &.{"x\ny"}, .want = "\"x\\ny\"" },
+        .{ .path = &.{"q\"b\\s"}, .want = "\"q\\\"b\\\\s\"" },
+        .{ .path = &.{"a.b"}, .want = "\"a.b\"" },
+        .{ .path = &.{ "a", "", "b" }, .want = "a.\"\".b" },
+    };
+    for (cases) |c| {
+        var arena: ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var aw: Io.Writer.Allocating = .init(a);
+        try encodeKey(&aw.writer, c.path, .{});
+        try testing.expectEqualStrings(c.want, aw.written());
+
+        const src = try std.fmt.allocPrint(a, "{s} = 1\n", .{aw.written()});
+        const root = try parser.parse(a, src, .{});
+        var cur = root;
+        for (c.path) |seg| {
+            try testing.expectEqual(@as(usize, 1), cur.table.count());
+            cur = cur.table.get(seg).?;
+        }
+        try testing.expectEqual(@as(i64, 1), cur.integer);
+    }
+}
+
+test "encodeInline writes nested inline forms" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings(
+        "{ value = 48.0, type = \"float\" }",
+        try encodeInlineAlloc(a, "t = { value = 48.0, type = \"float\" }", .{}),
+    );
+    try testing.expectEqualStrings(
+        "[{ a = 1 }, { b = 2 }]",
+        try encodeInlineAlloc(a, "t = [{ a = 1 }, { b = 2 }]", .{}),
+    );
+    try testing.expectEqualStrings(
+        "{ outer = { inner = true } }",
+        try encodeInlineAlloc(a, "t = { outer = { inner = true } }", .{}),
+    );
+}
+
+test "encodeInline sort_keys sorts every depth" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "t = { b = { d = 1, c = 2 }, a = [ { z = 1, y = 2 } ] }";
+    try testing.expectEqualStrings(
+        "{ a = [{ y = 2, z = 1 }], b = { c = 2, d = 1 } }",
+        try encodeInlineAlloc(a, src, .{ .sort_keys = true }),
+    );
+    try testing.expectEqualStrings(
+        "{ b = { d = 1, c = 2 }, a = [{ z = 1, y = 2 }] }",
+        try encodeInlineAlloc(a, src, .{}),
+    );
+}
+
+test "writeInlineValue keeps insertion order" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try parser.parse(a, "t = { b = 1, a = { z = 1, y = 2 } }", .{});
+    var aw: Io.Writer.Allocating = .init(a);
+    try writeInlineValue(&aw.writer, root.table.get("t").?);
+    try testing.expectEqualStrings("{ b = 1, a = { z = 1, y = 2 } }", aw.written());
 }
