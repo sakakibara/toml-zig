@@ -231,7 +231,10 @@ try doc.setSegments(&.{ "host", "example.com" }, "1.2.3.4");
 Missing intermediate tables along a path are created too, whichever
 setter is used: `set("a.b.c", v)` on a document lacking `a` or `a.b`
 creates them as one combined `[a.b]` header (TOML's implicit-super-table
-rule). Array elements are still only ever replaced, never created.
+rule). A key added to a table made by dotted keys (`a.b = 1` with no
+`[a]` header) is written as a dotted key next to that table's other
+keys, since TOML forbids a header for such a table. Array elements are
+still only ever replaced, never created.
 
 ### Source spans
 
