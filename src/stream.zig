@@ -1225,6 +1225,12 @@ test "gate B: accept/reject decision matches buffered parse" {
         .{ .src = "[[w]]\na = 1\n[[w]]\nb = 2\n[w.a]\nc = 3\n", .ok = true },
         // Header into a different child key of the aot element: accept.
         .{ .src = "[[w]]\na = 1\n[w.b]\nc = 2\n", .ok = true },
+
+        // A dotted key and a quoted key containing a dot are two keys in
+        // one inline table; the same key spelled twice is still refused.
+        .{ .src = "x = { a.b = 1, \"a.b\" = 2 }\n", .ok = true },
+        .{ .src = "x = { \"a.b\" = 1, a.b.c = 2 }\n", .ok = true },
+        .{ .src = "x = { 'a.b' = 1, \"a.b\" = 2 }\n", .ok = false },
     };
     for (cases) |c| {
         var buf_arena = std.heap.ArenaAllocator.init(testing.allocator);
