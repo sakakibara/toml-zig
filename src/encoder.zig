@@ -670,14 +670,16 @@ fn writeMultilineString(w: *Io.Writer, s: []const u8) EncodeError!void {
         switch (c) {
             '\\' => try w.writeAll("\\\\"),
             '"' => {
-                // Escape any run of 3+ quotes to avoid prematurely closing.
+                // In a run of 3+ quotes, escape every third one starting
+                // with the first, so no three raw quotes close the string.
                 var run: usize = 0;
-                while (i + run < s.len and s[i + run] == '"' and run < 5) run += 1;
+                while (i + run < s.len and s[i + run] == '"') run += 1;
                 if (run >= 3) {
-                    try w.writeByte('\\');
-                    try w.writeByte('"');
-                    var k: usize = 1;
-                    while (k < run) : (k += 1) try w.writeByte('"');
+                    var k: usize = 0;
+                    while (k < run) : (k += 1) {
+                        if (k % 3 == 0) try w.writeByte('\\');
+                        try w.writeByte('"');
+                    }
                     i += run - 1;
                 } else {
                     try w.writeByte('"');
@@ -689,6 +691,7 @@ fn writeMultilineString(w: *Io.Writer, s: []const u8) EncodeError!void {
             // spec, and even \r\n pairs are normalized away by compliant parsers
             // so the value would not survive a round-trip without escaping.
             0x0D => try w.writeAll("\\r"),
+            0x7F => try w.writeAll("\\u007F"),
             else => try w.writeByte(c),
         }
     }
@@ -910,6 +913,75 @@ test "encode long multi-line string uses triple-quote form" {
     defer arena2.deinit();
     const v2 = try parser.parse(arena2.allocator(), encoded, .{});
     try testing.expect(Value.eql(v1, v2));
+}
+
+fn expectDelRoundTrip(len_pad: usize) !void {
+    const alloc = testing.allocator;
+    var arena: ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const orig = try a.alloc(u8, 9 + 1 + len_pad);
+    @memcpy(orig[0..9], "line one\n");
+    orig[9] = 0x7f;
+    @memset(orig[10..], 'a');
+    var table: Value.Table = .empty;
+    try table.put(a, "s", .{ .string = orig });
+    const encoded = try allocEncode(alloc, .{ .table = table });
+    defer alloc.free(encoded);
+    try testing.expect(std.mem.find(u8, encoded, "\\u007F") != null);
+    try testing.expectEqual(len_pad >= 50, std.mem.find(u8, encoded, "\"\"\"") != null);
+
+    var arena2: ArenaAllocator = .init(alloc);
+    defer arena2.deinit();
+    const parsed = try parser.parse(arena2.allocator(), encoded, .{});
+    try testing.expectEqualStrings(orig, parsed.table.get("s").?.string);
+}
+
+test "encode multiline string with DEL round-trips" {
+    try expectDelRoundTrip(60);
+}
+
+test "encode short string with DEL round-trips" {
+    try expectDelRoundTrip(10);
+}
+
+fn expectMultilineRoundTrip(a: Allocator, orig: []const u8) !void {
+    var table: Value.Table = .empty;
+    try table.put(a, "s", .{ .string = orig });
+    const encoded = try allocEncode(a, .{ .table = table });
+    try testing.expect(std.mem.startsWith(u8, encoded, "s = \"\"\"\n"));
+    const parsed = try parser.parse(a, encoded, .{});
+    try testing.expectEqualStrings(orig, parsed.table.get("s").?.string);
+}
+
+test "encode multiline string with quote runs round-trips" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (1..13) |n| {
+        const quotes = try a.alloc(u8, n);
+        @memset(quotes, '"');
+        const x: [60]u8 = @splat('x');
+        try expectMultilineRoundTrip(a, try std.mem.concat(a, u8, &.{ quotes, "\n", &x }));
+        try expectMultilineRoundTrip(a, try std.mem.concat(a, u8, &.{ &x, quotes, "\n", &x }));
+        try expectMultilineRoundTrip(a, try std.mem.concat(a, u8, &.{ &x, "\n", quotes }));
+    }
+}
+
+test "encode multiline strings round-trip for mixed special bytes" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x70c1);
+    const r = prng.random();
+    const alphabet = "a '\t\r\n\"\"\"\\\x7f";
+    var buf: [140]u8 = undefined;
+    for (0..20_000) |_| {
+        const len = 60 + r.uintLessThan(usize, buf.len - 60);
+        for (buf[0..len]) |*b| b.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+        buf[r.uintLessThan(usize, len)] = '\n';
+        try expectMultilineRoundTrip(a, buf[0..len]);
+    }
 }
 
 test "encodeTyped: un-annotated struct matches encode output" {
