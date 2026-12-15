@@ -41,7 +41,10 @@
 //! - Setting a key whose enclosing section header does not yet exist
 //!   creates the missing table header (covering every missing segment
 //!   in one `[a.b.c]`-style line, TOML's implicit-super-table rule) and
-//!   appends the leaf key under it, at the end of the document.
+//!   appends the leaf key under it, at the end of the document. When
+//!   that table is one made by dotted keys (`a.b = 1` with no `[a]`),
+//!   the new key is written as a dotted key after the table's last
+//!   line instead, since TOML forbids a `[a]` header for it.
 //! - Adding a new key to an existing section appends it as the last
 //!   entry of that section; surrounding formatting (other keys,
 //!   blank lines, comments) is preserved.
@@ -500,6 +503,22 @@ pub const Document = struct {
             try self.items.append(self.arena, new_item);
             try self.kv_index.put(self.arena, new_item.kv.full_path, self.items.items.len - 1);
             try self.section_end.put(self.arena, "", self.items.items.len - 1);
+        } else if (self.dottedTableAppendPoint(enclosing)) |point| {
+            // `enclosing` is a table made by dotted keys (`a.b = 1`), which a
+            // `[header]` may not reopen: add one more dotted key after the
+            // table's last one, relative to that line's own section.
+            try self.ensureItemEndsWithNewline(point.after_idx);
+            const key_raw = try renderHeaderSegments(self.arena, segments[point.section_len..]);
+            const full_segments = try dupeSegments(self.arena, segments);
+            const new_item: Item = .{ .kv = .{
+                .raw = try std.fmt.allocPrint(self.arena, "{s} = {s}{s}", .{ key_raw, raw_value, self.newline() }),
+                .full_path = try std.mem.join(self.arena, ".", full_segments),
+                .full_path_segments = full_segments,
+                .value_offset = key_raw.len + " = ".len,
+                .value_len = raw_value.len,
+            } };
+            try self.items.insert(self.arena, point.after_idx + 1, new_item);
+            try self.rebuildIndices();
         } else {
             // Section doesn't exist: create the header covering every
             // missing segment, then recurse to add the key now that the
@@ -895,6 +914,26 @@ pub const Document = struct {
             if (item == .kv and segArrayEq(item.kv.full_path_segments, segments)) return i;
         }
         return null;
+    }
+
+    const DottedAppendPoint = struct { after_idx: usize, section_len: usize };
+
+    /// When `enclosing` is a table made by dotted keys: the index of the
+    /// last kv line whose key passes through it, and the segment count of
+    /// the section that line is in (0 for the root). Null otherwise.
+    fn dottedTableAppendPoint(self: *const Document, enclosing: []const []const u8) ?DottedAppendPoint {
+        var section_len: usize = 0;
+        var found: ?DottedAppendPoint = null;
+        for (self.items.items, 0..) |item, i| switch (item) {
+            .header => |h| section_len = h.path_segments.len,
+            .kv => |k| {
+                const p = k.full_path_segments;
+                if (section_len < enclosing.len and p.len > enclosing.len and segArrayEq(p[0..enclosing.len], enclosing))
+                    found = .{ .after_idx = i, .section_len = section_len };
+            },
+            else => {},
+        };
+        return found;
     }
 
     /// Where to insert a new kv line addressed to `enclosing` (a table's
@@ -2329,6 +2368,52 @@ fn expectEdited(src: []const u8, edit: *const fn (*Document) anyerror!void, want
     defer aw.deinit();
     try doc.emit(&aw.writer);
     try testing.expectEqualStrings(want, aw.written());
+}
+
+test "document: a key added to a table made by dotted keys is one more dotted key" {
+    try expectEdited("server.host = \"a\"\nserver.port = 1\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.set("server.tls", true);
+        }
+    }.f, "server.host = \"a\"\nserver.port = 1\nserver.tls = true\n");
+    try expectEdited("[app]\nserver.host = \"a\"\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.set("app.server.tls", true);
+        }
+    }.f, "[app]\nserver.host = \"a\"\nserver.tls = true\n");
+    try expectEdited("server.host = \"a\"\n\n[other]\nx = 1\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.setSegments(&.{ "server", "my key" }, 1);
+        }
+    }.f, "server.host = \"a\"\nserver.\"my key\" = 1\n\n[other]\nx = 1\n");
+    try expectEdited("server.host = \"a\"\r\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.set("server.tls", true);
+        }
+    }.f, "server.host = \"a\"\r\nserver.tls = true\r\n");
+}
+
+test "document: a key added to a dotted-key table can be read, replaced and removed" {
+    var arena = ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var doc = try Document.parse(arena.allocator(), "server.host = \"a\"\n", .{});
+    try doc.set("server.tls", true);
+    try testing.expect(doc.get("server.tls").?.boolean);
+    try doc.set("server.tls", false);
+    try testing.expect(!doc.get("server.tls").?.boolean);
+    try doc.remove("server.tls");
+    var aw: Io.Writer.Allocating = .init(arena.allocator());
+    defer aw.deinit();
+    try doc.emit(&aw.writer);
+    try testing.expectEqualStrings("server.host = \"a\"\n", aw.written());
+}
+
+test "document: a table that exists only under a deeper header still gets a header" {
+    try expectEdited("[a.b.c]\nx = 1\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.set("a.b.y", 1);
+        }
+    }.f, "[a.b.c]\nx = 1\n\n[a.b]\ny = 1\n");
 }
 
 test "document: lines added to a CRLF document end with CRLF" {
