@@ -28,6 +28,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   one more dotted key after the table's last one, instead of failing
   with `error.TomlParseError` from a `[server]` header the
   specification does not allow.
+- `Document.parse` refused a document holding a dotted key inside an
+  inline table (`x = { a.b = 1 }`) with `InvalidValue`; such documents
+  now parse, and `set` and `remove` reach the keys those dotted keys
+  name. An invalid document holding such a key still fails with
+  `InvalidValue`.
 
 ## [0.6.0] - 2026-07-22
 

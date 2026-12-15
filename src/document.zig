@@ -148,15 +148,16 @@ const InlineTableLayout = struct {
 /// One key-value pair inside an inline table, with surrounding whitespace
 /// and punctuation preserved verbatim.
 const InlineEntry = struct {
-    /// Raw bytes of the key: bare, basic-quoted, or literal-quoted.
+    /// Raw bytes of the key: bare, basic-quoted, literal-quoted, or a
+    /// dotted key made of those.
     key_raw: []const u8,
 
-    /// Decoded key identity: quotes stripped and escape sequences
-    /// interpreted (e.g., `"a\tb"` decodes to `a<TAB>b`). This matches the
-    /// decoded dotted paths that callers pass to set/remove, so lookups
-    /// compare decoded-vs-decoded. `key_raw` keeps the source bytes for
-    /// lossless emit.
-    key: []const u8,
+    /// Decoded key segments: quotes stripped and escape sequences
+    /// interpreted (e.g., `"a\tb"` decodes to `a<TAB>b`), one per dotted
+    /// segment. This matches the decoded segments that callers pass to
+    /// set/remove, so lookups compare decoded-vs-decoded. `key_raw` keeps
+    /// the source bytes for lossless emit.
+    path: []const []const u8,
 
     /// Bytes between key and value: `=` plus its surrounding spaces.
     sep: []const u8,
@@ -230,7 +231,18 @@ pub const Document = struct {
             .aot_paths = .empty,
             .parsed = undefined,
         };
-        try tokenize(&doc, source);
+        // toml-zig 0.7.x: a document with a dotted key in an inline table
+        // still fails with InvalidValue and no diagnostic when it is invalid;
+        // delete in 0.8.0.
+        var dotted = false;
+        tokenize(&doc, source, &dotted) catch |e| return if (dotted and e != error.OutOfMemory) error.InvalidValue else e;
+        if (dotted) {
+            var strict = options;
+            strict.errors = null;
+            strict.spans = null;
+            doc.parsed = parser_mod.parse(arena, source, strict) catch |e| return if (e == error.OutOfMemory) e else error.InvalidValue;
+            if (options.spans == null) return doc;
+        }
         // Cross-check by running the strict parser; this also gives us
         // the parsed Value tree for `get` queries.
         doc.parsed = try parser_mod.parse(arena, source, options);
@@ -1139,10 +1151,6 @@ fn validateValueLiteral(arena: Allocator, raw: []const u8) Error!void {
     }
 }
 
-/// Mutate the layout in place: locate the entry matching sub_path's
-/// head, descend recursively for nested inline tables, replace the
-/// leaf entry's value bytes with raw_value. Errors on a sub-path
-/// through a scalar.
 /// Deep-copy a layout so it can be edited without touching the original
 /// (needed for rollback: the editors mutate a layout in place). Byte slices
 /// (`open`, `close`, keys, seps, raw values, trailings) are immutable and
@@ -1163,32 +1171,51 @@ fn cloneLayout(arena: Allocator, src: *const InlineTableLayout) Error!*InlineTab
     return out;
 }
 
-fn setInLayout(arena: Allocator, layout: *InlineTableLayout, segments: []const []const u8, raw_value: []const u8) Error!void {
-    const head = segments[0];
-    const tail = segments[1..];
-
-    for (layout.entries.items) |*entry| {
-        if (std.mem.eql(u8, entry.key, head)) {
-            if (tail.len == 0) {
-                entry.value = .{ .raw = try arena.dupe(u8, raw_value) };
-            } else {
-                switch (entry.value) {
-                    .inline_table => |inner| try setInLayout(arena, inner, tail, raw_value),
-                    .raw => return error.InvalidValue,
-                }
-            }
-            return;
-        }
-    }
-    // Key not present at this level.
-    if (tail.len != 0) return error.PathNotFound;
-    try appendInlineEntry(arena, layout, head, raw_value);
+/// True when `entry` names `segments` or a table along it.
+fn entryLeadsTo(entry: InlineEntry, segments: []const []const u8) bool {
+    return entry.path.len <= segments.len and segArrayEq(entry.path, segments[0..entry.path.len]);
 }
 
-fn appendInlineEntry(arena: Allocator, layout: *InlineTableLayout, key: []const u8, raw_value: []const u8) Error!void {
-    // `key` is the decoded identity; re-encode it to valid TOML key bytes
+/// Mutate the layout in place: find the entry whose key path leads to
+/// `segments`, descend into nested inline tables, and replace the leaf
+/// entry's value bytes with `raw_value`, or append a new entry when the
+/// key's table is this layout or one its dotted keys define. Errors on a
+/// path through a scalar.
+fn setInLayout(arena: Allocator, layout: *InlineTableLayout, segments: []const []const u8, raw_value: []const u8) Error!void {
+    for (layout.entries.items) |*entry| {
+        if (!entryLeadsTo(entry.*, segments)) continue;
+        const tail = segments[entry.path.len..];
+        if (tail.len == 0) {
+            entry.value = .{ .raw = try arena.dupe(u8, raw_value) };
+        } else {
+            switch (entry.value) {
+                .inline_table => |inner| try setInLayout(arena, inner, tail, raw_value),
+                .raw => return error.InvalidValue,
+            }
+        }
+        return;
+    }
+    // Key not present at this level. A longer path is added as a dotted
+    // key only when dotted keys here already define its table.
+    const table = segments[0 .. segments.len - 1];
+    if (table.len > 0) {
+        for (layout.entries.items) |entry| {
+            if (entry.path.len > table.len and segArrayEq(entry.path[0..table.len], table)) break;
+        } else return error.PathNotFound;
+    }
+    try appendInlineEntry(arena, layout, segments, raw_value);
+}
+
+fn appendInlineEntry(arena: Allocator, layout: *InlineTableLayout, segments: []const []const u8, raw_value: []const u8) Error!void {
+    // `segments` are decoded; re-encode each to valid TOML key bytes
     // (quoting spaces/specials) for the emitted `key_raw`.
-    const key_raw = try encodeKey(arena, key);
+    var key_bytes: ArrayList(u8) = .empty;
+    for (segments, 0..) |segment, i| {
+        if (i > 0) try key_bytes.append(arena, '.');
+        try key_bytes.appendSlice(arena, try encodeKey(arena, segment));
+    }
+    const key_raw = key_bytes.items;
+    const path = try arena.dupe([]const u8, segments);
     if (layout.entries.items.len == 0) {
         // Empty inline table: `{}` -> `{ key = value }`.
         // Preserve any existing open/close content by checking if open already
@@ -1199,7 +1226,7 @@ fn appendInlineEntry(arena: Allocator, layout: *InlineTableLayout, key: []const 
         }
         try layout.entries.append(arena, .{
             .key_raw = key_raw,
-            .key = try arena.dupe(u8, key),
+            .path = path,
             .sep = try arena.dupe(u8, " = "),
             .value = .{ .raw = try arena.dupe(u8, raw_value) },
             .trailing = try arena.dupe(u8, " "),
@@ -1244,7 +1271,7 @@ fn appendInlineEntry(arena: Allocator, layout: *InlineTableLayout, key: []const 
         last.trailing = try std.mem.concat(arena, u8, &.{ comma, head, line_end, wsTail(inter_pattern) });
         try layout.entries.append(arena, .{
             .key_raw = key_raw,
-            .key = try arena.dupe(u8, key),
+            .path = path,
             .sep = sep,
             .value = .{ .raw = try arena.dupe(u8, raw_value) },
             .trailing = new_entry_trailing,
@@ -1272,7 +1299,7 @@ fn appendInlineEntry(arena: Allocator, layout: *InlineTableLayout, key: []const 
 
     try layout.entries.append(arena, .{
         .key_raw = key_raw,
-        .key = try arena.dupe(u8, key),
+        .path = path,
         .sep = try arena.dupe(u8, last.sep),
         .value = .{ .raw = try arena.dupe(u8, raw_value) },
         .trailing = new_entry_trailing,
@@ -1331,11 +1358,9 @@ fn encodeKey(arena: Allocator, key: []const u8) Error![]const u8 {
 /// entry was found and removed, false when not found. Strips a now-redundant
 /// trailing comma from the preceding entry when the removed entry was last.
 fn removeFromLayout(arena: Allocator, layout: *InlineTableLayout, segments: []const []const u8) Error!bool {
-    const head = segments[0];
-    const tail = segments[1..];
-
     for (layout.entries.items, 0..) |entry, i| {
-        if (std.mem.eql(u8, entry.key, head)) {
+        if (entryLeadsTo(entry, segments)) {
+            const tail = segments[entry.path.len..];
             if (tail.len == 0) {
                 const removed = entry;
                 _ = layout.entries.orderedRemove(i);
@@ -1394,7 +1419,7 @@ const Tokenizer = struct {
     pos: usize = 0,
 };
 
-fn tokenize(doc: *Document, src: []const u8) !void {
+fn tokenize(doc: *Document, src: []const u8, dotted: *bool) !void {
     var tok: Tokenizer = .{ .source = src };
     var current_section: []const u8 = "";
     var current_section_segments: []const []const u8 = &.{};
@@ -1507,7 +1532,7 @@ fn tokenize(doc: *Document, src: []const u8) !void {
 
         const value_text = src[value_start..value_end];
         const inline_layout: ?*InlineTableLayout = if (value_text.len > 0 and value_text[0] == '{')
-            try parseInlineLayout(doc.arena, value_text, 0)
+            try scanInlineLayout(doc.arena, value_text, 0, dotted)
         else
             null;
 
@@ -1705,6 +1730,13 @@ const max_layout_depth: usize = (parser_mod.ParseOptions{}).max_depth;
 /// nesting level; recursion past `max_layout_depth` returns
 /// `error.NestingTooDeep` rather than overflowing the stack.
 fn parseInlineLayout(arena: Allocator, value_bytes: []const u8, depth: usize) Error!*InlineTableLayout {
+    var dotted = false;
+    return scanInlineLayout(arena, value_bytes, depth, &dotted);
+}
+
+/// `parseInlineLayout`, setting `dotted` once the scan reaches a dotted
+/// key, even when it then fails.
+fn scanInlineLayout(arena: Allocator, value_bytes: []const u8, depth: usize, dotted: *bool) Error!*InlineTableLayout {
     if (depth >= max_layout_depth) return error.NestingTooDeep;
     if (value_bytes.len < 2 or value_bytes[0] != '{') return error.InvalidValue;
 
@@ -1733,23 +1765,33 @@ fn parseInlineLayout(arena: Allocator, value_bytes: []const u8, depth: usize) Er
     }
 
     while (true) {
-        // Scan key.
+        // Scan key: one or more segments joined by `.`, with optional
+        // blanks around each dot.
         const key_start = pos;
-        if (value_bytes[pos] == '"' or value_bytes[pos] == '\'') {
-            const allow_escape = value_bytes[pos] == '"';
-            const quote = value_bytes[pos];
-            pos = scanQuotedString(value_bytes, pos, quote, allow_escape);
-        } else {
-            while (pos < value_bytes.len) : (pos += 1) {
-                const c = value_bytes[pos];
-                if (c == ' ' or c == '\t' or c == '=') break;
-                if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) break;
+        while (true) {
+            if (pos < value_bytes.len and (value_bytes[pos] == '"' or value_bytes[pos] == '\'')) {
+                const allow_escape = value_bytes[pos] == '"';
+                const quote = value_bytes[pos];
+                pos = scanQuotedString(value_bytes, pos, quote, allow_escape);
+            } else {
+                while (pos < value_bytes.len) : (pos += 1) {
+                    const c = value_bytes[pos];
+                    if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) break;
+                }
             }
+            var next = pos;
+            while (next < value_bytes.len and (value_bytes[next] == ' ' or value_bytes[next] == '\t')) next += 1;
+            if (next >= value_bytes.len or value_bytes[next] != '.') break;
+            pos = next + 1;
+            dotted.* = true;
+            while (pos < value_bytes.len and (value_bytes[pos] == ' ' or value_bytes[pos] == '\t')) pos += 1;
         }
         const key_raw = value_bytes[key_start..pos];
-        // Decoded identity for matching: quotes stripped, escapes interpreted,
-        // so it lines up with the decoded paths callers pass to set/remove.
-        const key_text = parser_mod.decodeKeyPath(arena, key_raw) catch key_raw;
+        // Decoded segments for matching: quotes stripped, escapes
+        // interpreted, so they line up with the decoded segments callers
+        // pass to set/remove.
+        const key_path = parser_mod.decodeKeyPathSegments(arena, key_raw) catch
+            try arena.dupe([]const u8, &.{key_raw});
 
         // Scan sep: optional ws + `=` + optional ws.
         const sep_start = pos;
@@ -1766,7 +1808,7 @@ fn parseInlineLayout(arena: Allocator, value_bytes: []const u8, depth: usize) Er
             const inner_start = pos;
             const inner_end = scanBalanced(value_bytes, pos, '{', '}');
             const inner_bytes = value_bytes[inner_start..inner_end];
-            const inner_layout = try parseInlineLayout(arena, inner_bytes, depth + 1);
+            const inner_layout = try scanInlineLayout(arena, inner_bytes, depth + 1, dotted);
             value = .{ .inline_table = inner_layout };
             pos = inner_end;
         } else {
@@ -1793,7 +1835,7 @@ fn parseInlineLayout(arena: Allocator, value_bytes: []const u8, depth: usize) Er
 
         try layout.entries.append(arena, .{
             .key_raw = key_raw,
-            .key = key_text,
+            .path = key_path,
             .sep = sep,
             .value = value,
             .trailing = trailing,
@@ -2681,14 +2723,14 @@ test "InlineTableLayout: types exist and are usable" {
 
     const entry: InlineEntry = .{
         .key_raw = "x",
-        .key = "x",
+        .path = &.{"x"},
         .sep = " = ",
         .value = .{ .raw = "1" },
         .trailing = "",
     };
     const iv: InlineValue = entry.value;
     try testing.expectEqualStrings("1", iv.raw);
-    try testing.expectEqualStrings("x", entry.key);
+    try testing.expectEqualStrings("x", entry.path[0]);
 }
 
 test "Document.parse: deeply nested inline table errors instead of overflowing" {
@@ -2746,7 +2788,7 @@ test "parseInlineLayout: single key tight spacing" {
     const layout = try parseInlineLayout(arena.allocator(), "{x=1}", 0);
     try testing.expectEqual(@as(usize, 1), layout.entries.items.len);
     const e = layout.entries.items[0];
-    try testing.expectEqualStrings("x", e.key);
+    try testing.expectEqualStrings("x", e.path[0]);
     try testing.expectEqualStrings("x", e.key_raw);
     try testing.expectEqualStrings("=", e.sep);
     try testing.expectEqualStrings("1", e.value.raw);
@@ -2760,12 +2802,12 @@ test "parseInlineLayout: loose spacing" {
     try testing.expectEqual(@as(usize, 2), layout.entries.items.len);
     try testing.expectEqualStrings("{ ", layout.open);
     const e0 = layout.entries.items[0];
-    try testing.expectEqualStrings("x", e0.key);
+    try testing.expectEqualStrings("x", e0.path[0]);
     try testing.expectEqualStrings(" = ", e0.sep);
     try testing.expectEqualStrings("1", e0.value.raw);
     try testing.expectEqualStrings(", ", e0.trailing);
     const e1 = layout.entries.items[1];
-    try testing.expectEqualStrings("y", e1.key);
+    try testing.expectEqualStrings("y", e1.path[0]);
     try testing.expectEqualStrings("2", e1.value.raw);
     try testing.expectEqualStrings(" ", e1.trailing);
     try testing.expectEqualStrings("}", layout.close);
@@ -2777,11 +2819,11 @@ test "parseInlineLayout: nested inline table" {
     const layout = try parseInlineLayout(arena.allocator(), "{ a = 1, inner = { x = 9 }, b = 2 }", 0);
     try testing.expectEqual(@as(usize, 3), layout.entries.items.len);
     const inner_entry = layout.entries.items[1];
-    try testing.expectEqualStrings("inner", inner_entry.key);
+    try testing.expectEqualStrings("inner", inner_entry.path[0]);
     try testing.expect(inner_entry.value == .inline_table);
     const inner_layout = inner_entry.value.inline_table;
     try testing.expectEqual(@as(usize, 1), inner_layout.entries.items.len);
-    try testing.expectEqualStrings("x", inner_layout.entries.items[0].key);
+    try testing.expectEqualStrings("x", inner_layout.entries.items[0].path[0]);
     try testing.expectEqualStrings("9", inner_layout.entries.items[0].value.raw);
 }
 
@@ -2791,7 +2833,7 @@ test "parseInlineLayout: quoted key" {
     const layout = try parseInlineLayout(arena.allocator(), "{ \"weird key\" = 1 }", 0);
     try testing.expectEqual(@as(usize, 1), layout.entries.items.len);
     const e = layout.entries.items[0];
-    try testing.expectEqualStrings("weird key", e.key);
+    try testing.expectEqualStrings("weird key", e.path[0]);
     try testing.expectEqualStrings("\"weird key\"", e.key_raw);
 }
 
@@ -3261,6 +3303,89 @@ test "document: new inline-table key with a space is quoted on emit" {
     try doc.emit(&aw.writer);
     try testing.expectEqualStrings("point = { a = 1, \"my key\" = 2 }\n", aw.written());
     try testing.expectEqual(@as(i64, 2), doc.get("point.my key").?.integer);
+}
+
+fn expectInlineEdit(src: []const u8, segments: []const []const u8, remove: bool, want: anyerror![]const u8) !void {
+    var arena = ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var doc = try Document.parse(arena.allocator(), src, .{});
+    const result = if (remove) doc.removeSegments(segments) else doc.setSegments(segments, @as(i64, 9));
+    var aw: Io.Writer.Allocating = .init(arena.allocator());
+    defer aw.deinit();
+    try doc.emit(&aw.writer);
+    if (want) |text| {
+        try result;
+        try testing.expectEqualStrings(text, aw.written());
+    } else |err| {
+        try testing.expectError(err, result);
+        try testing.expectEqualStrings(src, aw.written());
+    }
+}
+
+test "document: dotted keys inside an inline table parse and round-trip" {
+    var arena = ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const src = "x = { a.b = 1, a . \"c.d\" = 2, e = { f.'g' = 3 } }\n";
+    var doc = try Document.parse(arena.allocator(), src, .{});
+    try testing.expectEqual(@as(i64, 1), doc.get("x.a.b").?.integer);
+    try testing.expectEqual(@as(i64, 2), doc.get("x.a").?.table.get("c.d").?.integer);
+    try testing.expectEqual(@as(i64, 3), doc.get("x.e.f.g").?.integer);
+    var aw: Io.Writer.Allocating = .init(arena.allocator());
+    defer aw.deinit();
+    try doc.emit(&aw.writer);
+    try testing.expectEqualStrings(src, aw.written());
+}
+
+test "document: an invalid document with a dotted key in an inline table fails with InvalidValue" {
+    var arena = ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "x = { a. = 1 }\n",
+        "x = { a..b = 1 }\n",
+        "x = { a.b = 1, a = 2 }\n",
+        "x = { a.b = 1, a.b = 2 }\n",
+        "x = { a.b = 1 }\ny = \n",
+        "x = { a.b = 1 }\ny = { z = { a = 1 } }\nx = 2\n",
+        "x = { a = { b.c = 1 } }\nx = 2\n",
+        "y = { a = 1, a = 2 }\nx = { a.b = 1 }\n",
+    }) |src| {
+        var errs: std.ArrayList(parser_mod.Diagnostic) = .empty;
+        var spans: value_mod.Spans = .empty;
+        try testing.expectError(error.InvalidValue, Document.parse(a, src, .{ .errors = &errs, .spans = &spans }));
+        try testing.expectEqual(@as(usize, 0), errs.items.len);
+        try testing.expectEqual(@as(usize, 0), spans.count());
+    }
+    var deep: std.ArrayList(u8) = .empty;
+    try deep.appendSlice(a, "x = { a.b = 1, c = ");
+    for (0..200) |_| try deep.appendSlice(a, "{ k = ");
+    try deep.appendSlice(a, "1");
+    for (0..200) |_| try deep.appendSlice(a, " }");
+    try deep.appendSlice(a, " }\n");
+    try testing.expectError(error.InvalidValue, Document.parse(a, deep.items, .{}));
+    var spans: value_mod.Spans = .empty;
+    _ = try Document.parse(a, "x = { a.b = 1 }\n", .{ .spans = &spans });
+    try testing.expect(spans.count() > 0);
+    var errs: std.ArrayList(parser_mod.Diagnostic) = .empty;
+    try testing.expectError(error.TomlParseError, Document.parse(a, "x = { a = 1, a = 2 }\n", .{ .errors = &errs }));
+    try testing.expect(errs.items.len > 0);
+}
+
+test "document: edits through dotted keys inside an inline table" {
+    const src = "x = { a.b = 1, c = 2 }\n";
+    try expectInlineEdit(src, &.{ "x", "a", "b" }, false, "x = { a.b = 9, c = 2 }\n");
+    try expectInlineEdit(src, &.{ "x", "a", "e" }, false, "x = { a.b = 1, c = 2, a.e = 9 }\n");
+    try expectInlineEdit("x = { a.b.c = 1 }\n", &.{ "x", "a", "b", "d" }, false, "x = { a.b.c = 1, a.b.d = 9 }\n");
+    try expectInlineEdit("x = { a . b = 1 }\n", &.{ "x", "a", "b" }, false, "x = { a . b = 9 }\n");
+    try expectInlineEdit("x = { a.\"c.d\" = 1, e = 2 }\n", &.{ "x", "a", "c.d" }, true, "x = { e = 2 }\n");
+    try expectInlineEdit(src, &.{ "x", "a", "e", "f" }, false, error.PathNotFound);
+    try expectInlineEdit(src, &.{ "x", "a", "b" }, true, "x = { c = 2 }\n");
+    try expectInlineEdit("x = { c = 2, a.b = 1 }\n", &.{ "x", "a", "b" }, true, "x = { c = 2 }\n");
+    try expectInlineEdit("x = { a.b = { c = 1 } }\n", &.{ "x", "a", "b", "d" }, false, "x = { a.b = { c = 1, d = 9 } }\n");
+    try expectInlineEdit(src, &.{ "x", "q", "r" }, false, error.PathNotFound);
+    try expectInlineEdit(src, &.{ "x", "a", "b", "c" }, false, error.InvalidValue);
+    try expectInlineEdit(src, &.{ "x", "a" }, false, error.TomlParseError);
+    try expectInlineEdit(src, &.{ "x", "a" }, true, error.PathNotFound);
 }
 
 test "document: inline-table escape key updates in place, no duplicate" {
