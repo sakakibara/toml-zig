@@ -46,6 +46,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a line break, and when the table was written inside another inline
   table or after leading blanks; it now adds the key inside the inline
   table.
+- `Document.moveSection` wrote a document's last line, when it had no
+  line ending, joined to the line after it (`y = 2[a]`) once that line
+  was no longer last: when its section moved up, or another section
+  moved after it. It now ends that line.
 
 ## [0.7.0] - 2026-11-05
 
