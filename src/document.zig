@@ -813,6 +813,12 @@ pub const Document = struct {
         };
         try self.items.insertSlice(self.arena, insert_at, block);
 
+        // Only the document's last item may lack a line ending, and the move
+        // can take that item off the end or put the block after it.
+        const last = self.items.items.len - 1;
+        if (insert_at > 0 and insert_at - 1 < last) try self.ensureItemEndsWithNewline(insert_at - 1);
+        if (insert_at + block.len - 1 < last) try self.ensureItemEndsWithNewline(insert_at + block.len - 1);
+
         // The shifts above invalidate kv_index/section_end; rebuild from scratch.
         try self.rebuildIndices();
     }
@@ -2731,6 +2737,29 @@ test "document: moveSection swaps section order" {
     const client_idx = std.mem.indexOf(u8, out, "[client]").?;
     const server_idx = std.mem.indexOf(u8, out, "[server]").?;
     try testing.expect(client_idx < server_idx);
+}
+
+test "document: moveSection ends a line that leaves the end of the document" {
+    const Case = struct { src: []const u8, header: []const u8, where: Document.Position, target: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .src = "[a]\nx = 1\n[b]\ny = 2", .header = "b", .where = .before, .target = "a", .want = "[b]\ny = 2\n[a]\nx = 1\n" },
+        .{ .src = "[a]\nx = 1\n[b]\ny = 2", .header = "a", .where = .after, .target = "b", .want = "[b]\ny = 2\n[a]\nx = 1\n" },
+        .{ .src = "[a]\nx = 1\n[b]\ny = 2\n[c]\nz = 3", .header = "c", .where = .after, .target = "a", .want = "[a]\nx = 1\n[c]\nz = 3\n[b]\ny = 2\n" },
+        .{ .src = "[a]\nx = 1\n[b]\ny = 2", .header = "b", .where = .after, .target = "a", .want = "[a]\nx = 1\n[b]\ny = 2" },
+        .{ .src = "[a]\nx = 1\n[b]\nt = { y = 1 }", .header = "b", .where = .before, .target = "a", .want = "[b]\nt = { y = 1, z = 2 }\n[a]\nx = 1\n" },
+    };
+    for (cases) |c| {
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var doc = try Document.parse(arena.allocator(), c.src, .{});
+        try doc.moveSection(c.header, c.where, c.target);
+        if (doc.has("b.t")) try doc.set("b.t.z", 2);
+        var aw: Io.Writer.Allocating = .init(arena.allocator());
+        defer aw.deinit();
+        try doc.emit(&aw.writer);
+        try testing.expectEqualStrings(c.want, aw.written());
+        _ = try Document.parse(arena.allocator(), aw.written(), .{});
+    }
 }
 
 test "Document.set: comptime-dispatched native values" {
