@@ -282,7 +282,9 @@ pub const Document = struct {
 
     /// Set `path` to literal TOML source. `raw` must be a well-formed value
     /// literal (e.g. `"\"x\""`, `42`, `true`, `[1, 2]`, `{ x = 1 }`). The
-    /// library validates by re-parsing; on failure returns InvalidValue.
+    /// library validates by re-parsing: a malformed literal returns
+    /// InvalidValue, and an edit the document cannot hold (a key that
+    /// conflicts with another) returns TomlParseError and is rolled back.
     /// Use `set` (comptime-dispatched) for native values; this is the escape
     /// hatch for splicing in already-formatted TOML source.
     /// True when `path` is, or descends through, an array-of-tables. Such a
@@ -505,7 +507,20 @@ pub const Document = struct {
             try self.kv_index.put(self.arena, new_item.kv.full_path, after_idx + 1);
             try self.section_end.put(self.arena, try std.mem.join(self.arena, ".", enclosing), after_idx + 1);
         } else if (enclosing.len == 0) {
-            // Root-level key but the document has no root content yet -- just append.
+            // Root-level key but the document has no root key yet: it goes
+            // before the first header and the comment lines attached to it,
+            // or at the end when there is no header.
+            var at: usize = self.items.items.len;
+            for (self.items.items, 0..) |item, i| {
+                if (item == .header) {
+                    at = i;
+                    break;
+                }
+            }
+            if (at < self.items.items.len) {
+                while (at > 0 and self.items.items[at - 1] == .comment) at -= 1;
+            }
+            if (at > 0) try self.ensureItemEndsWithNewline(at - 1);
             const fmt = try formatKvLine(self.arena, leaf, raw_value, self.newline());
             const full_segments = try dupeSegments(self.arena, segments);
             const found = try layoutOf(self.arena, raw_value);
@@ -517,9 +532,8 @@ pub const Document = struct {
                 .value_len = raw_value.len,
                 .inline_layout = found.layout,
             } };
-            try self.items.append(self.arena, new_item);
-            try self.kv_index.put(self.arena, new_item.kv.full_path, self.items.items.len - 1);
-            try self.section_end.put(self.arena, "", self.items.items.len - 1);
+            try self.items.insert(self.arena, at, new_item);
+            try self.rebuildIndices();
         } else if (self.dottedTableAppendPoint(enclosing)) |point| {
             // `enclosing` is a table made by dotted keys (`a.b = 1`), which a
             // `[header]` may not reopen: add one more dotted key after the
@@ -2713,6 +2727,35 @@ test "document: a key under an inline table survives the edits before it" {
         defer aw.deinit();
         try doc.emit(&aw.writer);
         try testing.expectEqualStrings(c.want, aw.written());
+    }
+}
+
+test "document: a first root key goes before the first header" {
+    const Case = struct { src: []const u8, path: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .src = "[s]\na = 1\n", .path = "x", .want = "x = 9\n[s]\na = 1\n" },
+        .{ .src = "[t]\na = 1\n", .path = "t", .want = "" },
+        .{ .src = "# top\n\n# about s\n[s]\na = 1\n", .path = "x", .want = "# top\n\nx = 9\n# about s\n[s]\na = 1\n" },
+        .{ .src = "[s]\r\na = 1\r\n", .path = "x", .want = "x = 9\r\n[s]\r\na = 1\r\n" },
+        .{ .src = "# only a comment", .path = "x", .want = "# only a comment\nx = 9\n" },
+        .{ .src = "[[p]]\na = 1\n", .path = "x", .want = "x = 9\n[[p]]\na = 1\n" },
+    };
+    for (cases) |c| {
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var doc = try Document.parse(arena.allocator(), c.src, .{});
+        if (c.want.len == 0) {
+            try testing.expectError(error.TomlParseError, doc.setLiteral(c.path, "9"));
+        } else {
+            try doc.setLiteral(c.path, "9");
+            try testing.expectEqual(@as(?i64, 9), doc.getT(i64, c.path));
+        }
+        var aw: Io.Writer.Allocating = .init(arena.allocator());
+        defer aw.deinit();
+        try doc.emit(&aw.writer);
+        try testing.expectEqualStrings(if (c.want.len == 0) c.src else c.want, aw.written());
+        try doc.set("y", 2);
+        try testing.expectEqual(@as(?i64, 2), doc.getT(i64, "y"));
     }
 }
 
