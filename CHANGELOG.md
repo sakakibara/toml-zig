@@ -50,6 +50,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   line ending, joined to the line after it (`y = 2[a]`) once that line
   was no longer last: when its section moved up, or another section
   moved after it. It now ends that line.
+- A `Document` setter adding the first top-level key to a document
+  with none appended it at the end. After a table header the key
+  landed in the last table: `set("x", 1)` on `[s]\na = 1` set `s.x`,
+  and `setLiteral("t", "9")` on `[t]\na = 1` set `t.t`. After a last
+  line with no line ending it was joined to that line, inside a final
+  comment or after a header. The key now goes before the first header
+  and the comment lines directly above it, on a line of its own; a key
+  that names an existing table, such as `t` there, now fails with
+  `TomlParseError`.
 
 ## [0.7.0] - 2026-11-05
 
