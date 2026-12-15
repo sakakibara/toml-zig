@@ -473,7 +473,7 @@ pub const Document = struct {
             try self.ensureItemEndsWithNewline(after_idx);
 
             // Append new kv right after the section's last item.
-            const fmt = try formatKvLine(self.arena, leaf, raw_value);
+            const fmt = try formatKvLine(self.arena, leaf, raw_value, self.newline());
             const full_segments = try dupeSegments(self.arena, segments);
             const new_item: Item = .{ .kv = .{
                 .raw = fmt.line,
@@ -488,7 +488,7 @@ pub const Document = struct {
             try self.section_end.put(self.arena, try std.mem.join(self.arena, ".", enclosing), after_idx + 1);
         } else if (enclosing.len == 0) {
             // Root-level key but the document has no root content yet -- just append.
-            const fmt = try formatKvLine(self.arena, leaf, raw_value);
+            const fmt = try formatKvLine(self.arena, leaf, raw_value, self.newline());
             const full_segments = try dupeSegments(self.arena, segments);
             const new_item: Item = .{ .kv = .{
                 .raw = fmt.line,
@@ -663,7 +663,7 @@ pub const Document = struct {
     pub fn addCommentBefore(self: *Document, path: []const u8, text: []const u8) Error!void {
         const idx = try self.editableKvIndex(path);
         try rejectMultilineComment(text);
-        const raw = try std.fmt.allocPrint(self.arena, "# {s}\n", .{text});
+        const raw = try std.fmt.allocPrint(self.arena, "# {s}{s}", .{ text, self.newline() });
         try self.items.insert(self.arena, idx, .{ .comment = raw });
         self.shiftIndices(idx, 1);
         self.refreshParsed() catch |e| {
@@ -678,7 +678,7 @@ pub const Document = struct {
         const idx = try self.editableKvIndex(path);
         try rejectMultilineComment(text);
         try self.ensureItemEndsWithNewline(idx);
-        const raw = try std.fmt.allocPrint(self.arena, "# {s}\n", .{text});
+        const raw = try std.fmt.allocPrint(self.arena, "# {s}{s}", .{ text, self.newline() });
         try self.items.insert(self.arena, idx + 1, .{ .comment = raw });
         self.shiftIndices(idx + 1, 1);
         self.refreshParsed() catch |e| {
@@ -726,7 +726,7 @@ pub const Document = struct {
         // The line ending: the trailing region is "<whitespace>[# comment]<newline>".
         // Find where the newline is so we can rebuild.
         const nl = std.mem.indexOfScalar(u8, after_value, '\n') orelse after_value.len;
-        const line_end = if (nl < after_value.len) "\n" else "";
+        const line_end = if (nl == after_value.len) "" else if (nl > 0 and after_value[nl - 1] == '\r') "\r\n" else "\n";
 
         const new_tail = if (text) |t|
             try std.fmt.allocPrint(self.arena, "  # {s}{s}", .{ t, line_end })
@@ -804,11 +804,18 @@ pub const Document = struct {
         }
     }
 
+    /// The line ending of the source's first line, written on every line
+    /// the editor adds: "\r\n" for a CRLF document, "\n" otherwise.
+    fn newline(self: *const Document) []const u8 {
+        const i = std.mem.indexOfScalar(u8, self.source, '\n') orelse return "\n";
+        return if (i > 0 and self.source[i - 1] == '\r') "\r\n" else "\n";
+    }
+
     fn ensureItemEndsWithNewline(self: *Document, idx: usize) !void {
         const item = self.items.items[idx];
         const raw = item.rawBytes();
         if (raw.len > 0 and raw[raw.len - 1] == '\n') return;
-        const new_raw = try std.mem.concat(self.arena, u8, &.{ raw, "\n" });
+        const new_raw = try std.mem.concat(self.arena, u8, &.{ raw, self.newline() });
         switch (item) {
             .blank => self.items.items[idx] = .{ .blank = new_raw },
             .comment => self.items.items[idx] = .{ .comment = new_raw },
@@ -855,10 +862,10 @@ pub const Document = struct {
     fn appendNewSectionSegments(self: *Document, enclosing: []const []const u8) !void {
         const needs_blank = self.items.items.len > 0 and !endsWithBlank(self.items.items);
         if (needs_blank) {
-            try self.items.append(self.arena, .{ .blank = "\n" });
+            try self.items.append(self.arena, .{ .blank = self.newline() });
         }
         const rendered = try renderHeaderSegments(self.arena, enclosing);
-        const raw = try std.fmt.allocPrint(self.arena, "[{s}]\n", .{rendered});
+        const raw = try std.fmt.allocPrint(self.arena, "[{s}]{s}", .{ rendered, self.newline() });
         const path_segments = try dupeSegments(self.arena, enclosing);
         const header_item: Item = .{ .header = .{
             .raw = raw,
@@ -1033,14 +1040,14 @@ fn dupeSegments(arena: Allocator, segments: []const []const u8) Error![]const []
 
 const FormattedKv = struct { line: []const u8, value_offset: usize };
 
-/// Format a `key = value\n` line. The key is re-emitted via the encoder so
+/// Format a `key = value` line ending in `newline`. The key is re-emitted via the encoder so
 /// a decoded special key (spaces, dots, etc.) is quoted into valid TOML.
 /// Returns the line and the byte offset where the value text begins, which
 /// depends on the emitted key length (it may differ from `key.len`).
-fn formatKvLine(arena: Allocator, key: []const u8, value: []const u8) !FormattedKv {
+fn formatKvLine(arena: Allocator, key: []const u8, value: []const u8, newline: []const u8) !FormattedKv {
     const key_raw = try encodeKey(arena, key);
     const value_offset: usize = key_raw.len + " = ".len;
-    const line = try std.fmt.allocPrint(arena, "{s} = {s}\n", .{ key_raw, value });
+    const line = try std.fmt.allocPrint(arena, "{s} = {s}{s}", .{ key_raw, value, newline });
     return .{ .line = line, .value_offset = value_offset };
 }
 
@@ -1186,14 +1193,16 @@ fn appendInlineEntry(arena: Allocator, layout: *InlineTableLayout, key: []const 
         // The bytes after the comment's line break (close-side padding)
         // move to the new entry.
         const nl = std.mem.indexOfScalarPos(u8, last.trailing, hash, '\n');
-        const new_entry_trailing: []const u8 = if (nl) |n|
-            try arena.dupe(u8, last.trailing[n..])
+        const eol: ?usize = if (nl) |n| (if (n > 0 and last.trailing[n - 1] == '\r') n - 1 else n) else null;
+        const new_entry_trailing: []const u8 = if (eol) |e|
+            try arena.dupe(u8, last.trailing[e..])
         else
             "";
         const comma: []const u8 = if (std.mem.indexOfScalar(u8, last.trailing, ',') == null) "," else "";
-        const head = if (nl) |n| last.trailing[0..n] else last.trailing;
+        const head = if (eol) |e| last.trailing[0..e] else last.trailing;
+        const line_end = if (eol) |e| last.trailing[e .. nl.? + 1] else "\n";
         const sep = try arena.dupe(u8, last.sep);
-        last.trailing = try std.mem.concat(arena, u8, &.{ comma, head, "\n", wsTail(inter_pattern) });
+        last.trailing = try std.mem.concat(arena, u8, &.{ comma, head, line_end, wsTail(inter_pattern) });
         try layout.entries.append(arena, .{
             .key_raw = key_raw,
             .key = try arena.dupe(u8, key),
@@ -1237,7 +1246,8 @@ fn stripInlineComment(arena: Allocator, t: []const u8) Error![]const u8 {
     const hash = std.mem.indexOfScalar(u8, t, '#') orelse return arena.dupe(u8, t);
     var head_end = hash;
     while (head_end > 0 and (t[head_end - 1] == ' ' or t[head_end - 1] == '\t')) head_end -= 1;
-    const nl = std.mem.indexOfScalarPos(u8, t, hash, '\n') orelse t.len;
+    var nl = std.mem.indexOfScalarPos(u8, t, hash, '\n') orelse t.len;
+    if (nl > hash and t[nl - 1] == '\r') nl -= 1;
     return std.mem.concat(arena, u8, &.{ t[0..head_end], t[nl..] });
 }
 
@@ -2308,6 +2318,78 @@ test "document: setTrailingComment adds and replaces" {
     aw.clearRetainingCapacity();
     try doc.emit(&aw.writer);
     try testing.expectEqualStrings("port = 8080\n", aw.written());
+}
+
+fn expectEdited(src: []const u8, edit: *const fn (*Document) anyerror!void, want: []const u8) !void {
+    var arena = ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var doc = try Document.parse(arena.allocator(), src, .{});
+    try edit(&doc);
+    var aw: Io.Writer.Allocating = .init(arena.allocator());
+    defer aw.deinit();
+    try doc.emit(&aw.writer);
+    try testing.expectEqualStrings(want, aw.written());
+}
+
+test "document: lines added to a CRLF document end with CRLF" {
+    try expectEdited("[server]\r\nhost = \"a\"\r\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.setLiteral("server.port", "8080");
+        }
+    }.f, "[server]\r\nhost = \"a\"\r\nport = 8080\r\n");
+    try expectEdited("[server]\r\nhost = \"a\"\r\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.setLiteral("client.id", "1");
+        }
+    }.f, "[server]\r\nhost = \"a\"\r\n\r\n[client]\r\nid = 1\r\n");
+    try expectEdited("a = 1\r\nb = 2", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.setLiteral("c", "3");
+        }
+    }.f, "a = 1\r\nb = 2\r\nc = 3\r\n");
+    try expectEdited("host = \"a\"\r\nport = 1\r\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.addCommentBefore("port", "note");
+        }
+    }.f, "host = \"a\"\r\n# note\r\nport = 1\r\n");
+    try expectEdited("host = \"a\"\r\nport = 1\r\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.addCommentAfter("host", "note");
+        }
+    }.f, "host = \"a\"\r\n# note\r\nport = 1\r\n");
+    try expectEdited("host = \"a\"\r\nport = 1\r\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.setTrailingComment("host", "note");
+        }
+    }.f, "host = \"a\"  # note\r\nport = 1\r\n");
+    try expectEdited("host = \"a\"  # old\r\nport = 1\r\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.setTrailingComment("host", null);
+        }
+    }.f, "host = \"a\"\r\nport = 1\r\n");
+    try expectEdited("t = {\r\n  a = 1, # c\r\n  b = 2,\r\n}\r\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.setLiteral("t.c", "3");
+        }
+    }.f, "t = {\r\n  a = 1, # c\r\n  b = 2,\r\n  c = 3,\r\n}\r\n");
+    try expectEdited("t = {\r\n  a = 1, # c\r\n}\r\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.setLiteral("t.b", "2");
+        }
+    }.f, "t = {\r\n  a = 1, # c\r\n  b = 2\r\n}\r\n");
+}
+
+test "document: lines added to an LF or empty document end with LF" {
+    try expectEdited("[server]\nhost = \"a\"\n", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.setLiteral("client.id", "1");
+        }
+    }.f, "[server]\nhost = \"a\"\n\n[client]\nid = 1\n");
+    try expectEdited("", struct {
+        fn f(d: *Document) anyerror!void {
+            try d.setLiteral("a", "1");
+        }
+    }.f, "a = 1\n");
 }
 
 test "document: setLiteral edits inside an inline table" {
