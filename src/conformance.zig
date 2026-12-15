@@ -1258,6 +1258,37 @@ test "inline: duplicate key is error" {
     try expectParseFails("x = {a = 1, a = 2}\n");
 }
 
+test "inline: a dotted key and a quoted key containing a dot are different keys" {
+    var p = try parseOk("x = { a.b = 1, \"a.b\" = 2 }\n");
+    defer p.deinit();
+    try testing.expectEqual(@as(i64, 1), getPath(p.value, &.{ "x", "a", "b" }).?.integer);
+    try testing.expectEqual(@as(i64, 2), getPath(p.value, &.{ "x", "a.b" }).?.integer);
+
+    var q = try parseOk("x = { \"a.b\" = 2, a.b = 1 }\n");
+    defer q.deinit();
+    try testing.expectEqual(@as(i64, 1), getPath(q.value, &.{ "x", "a", "b" }).?.integer);
+    try testing.expectEqual(@as(i64, 2), getPath(q.value, &.{ "x", "a.b" }).?.integer);
+
+    var r = try parseOk("x = { \"a.b\" = 1, a.b.c = 2 }\n");
+    defer r.deinit();
+    try testing.expectEqual(@as(i64, 2), getPath(r.value, &.{ "x", "a", "b", "c" }).?.integer);
+
+    var e = try parseOk("x = { \"a\\\\\".b = 1, \"a\\\\.b\" = 2 }\n");
+    defer e.deinit();
+    try testing.expectEqual(@as(i64, 1), getPath(e.value, &.{ "x", "a\\", "b" }).?.integer);
+    try testing.expectEqual(@as(i64, 2), getPath(e.value, &.{ "x", "a\\.b" }).?.integer);
+}
+
+test "inline: the same key spelled two ways is still a duplicate" {
+    try expectParseFails("x = { a.b = 1, a.b = 2 }\n");
+    try expectParseFails("x = { \"a.b\" = 1, \"a.b\" = 2 }\n");
+    try expectParseFails("x = { 'a.b' = 1, \"a.b\" = 2 }\n");
+    try expectParseFails("x = { a.b = 1, a = 2 }\n");
+    try expectParseFails("x = { a = 1, a.b = 2 }\n");
+    try expectParseFails("x = { a = { b = 1 }, a.c = 2 }\n");
+    try expectParseFails("x = { 'a\\b' = 1, \"a\\\\b\" = 2 }\n");
+}
+
 test "dotted: simple a.b.c in kv" {
     var p = try parseOk("a.b.c = 1\n");
     defer p.deinit();
