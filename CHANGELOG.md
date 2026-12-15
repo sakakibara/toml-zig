@@ -21,6 +21,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `encode` wrote a run of four or more `"` in a multiline string with
   three of them raw in a row, which closed the string early, so `parse`
   rejected the output; every third quote in a run is now escaped.
+- An inline table holding both a dotted key and a quoted key that
+  contains a dot, such as `x = { a.b = 1, "a.b" = 2 }`, now parses as
+  the two keys it holds instead of failing with `cannot redefine inline
+  key`, in `parse` and in the streaming reader alike.
 
 ## [0.7.0] - 2026-11-05
 

@@ -2026,7 +2026,8 @@ pub fn ParserOf(comptime Sink: type) type {
             defer self.depth -= 1;
             _ = self.match('{');
             var tbl: StringArrayHashMap(Value) = .empty;
-            // Local seal set: paths (as joined dotted keys) that have been
+            // Local seal set: paths (segments escaped and joined as the
+            // duplicate checks do, so `a.b` and `"a.b"` differ) that have been
             // directly assigned within THIS inline-table literal and therefore
             // cannot be extended via dotted-key in a later kv entry.
             var sealed: StringHashMap(void) = .empty;
@@ -2050,12 +2051,16 @@ pub fn ParserOf(comptime Sink: type) type {
                 // Build the path incrementally so we can check the seal set.
                 var fkbuf: ArrayList(u8) = .empty;
                 defer fkbuf.deinit(self.arena);
+                var seal_buf: ArrayList(u8) = .empty;
+                defer seal_buf.deinit(self.arena);
 
                 var t = &tbl;
                 for (parts.items[0 .. parts.items.len - 1], 0..) |part, i| {
                     if (i > 0) try fkbuf.append(self.arena, '.');
                     try fkbuf.appendSlice(self.arena, part);
-                    if (sealed.contains(fkbuf.items)) {
+                    if (i > 0) try seal_buf.append(self.arena, '.');
+                    try appendSeenSegment(self.arena, &seal_buf, part);
+                    if (sealed.contains(seal_buf.items)) {
                         return self.setErrorFmt("cannot extend inline key '{s}'", .{fkbuf.items});
                     }
                     if (t.getPtr(part)) |existing| {
@@ -2072,7 +2077,9 @@ pub fn ParserOf(comptime Sink: type) type {
                 const last = parts.items[parts.items.len - 1];
                 if (parts.items.len > 1) try fkbuf.append(self.arena, '.');
                 try fkbuf.appendSlice(self.arena, last);
-                if (sealed.contains(fkbuf.items)) {
+                if (parts.items.len > 1) try seal_buf.append(self.arena, '.');
+                try appendSeenSegment(self.arena, &seal_buf, last);
+                if (sealed.contains(seal_buf.items)) {
                     return self.setErrorFmt("cannot redefine inline key '{s}'", .{fkbuf.items});
                 }
                 if (t.contains(last)) return self.setError("duplicate key in inline table");
@@ -2085,8 +2092,8 @@ pub fn ParserOf(comptime Sink: type) type {
 
                 // Zero-copy: `last` is a slice into self.input.
                 try t.put(self.arena, last, value);
-                // Seal key MUST be duped: fkbuf is a temporary buffer.
-                const seal_key = try self.arena.dupe(u8, fkbuf.items);
+                // Seal key MUST be duped: seal_buf is a temporary buffer.
+                const seal_key = try self.arena.dupe(u8, seal_buf.items);
                 try sealed.put(self.arena, seal_key, {});
 
                 try self.skipWsAndComments();
