@@ -30,6 +30,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   line, a comment, a newline added after a final line that had none)
   and keep CRLF on a line whose trailing comment they set or remove.
   An LF or empty document still gets LF.
+- `Document.set` on a key of a table that exists only through dotted
+  keys (`server.host = "a"`, then `set("server.tls", true)`) now adds
+  one more dotted key after the table's last one, instead of failing
+  with `error.TomlParseError` from a `[server]` header the
+  specification does not allow.
 
 ## [0.7.0] - 2026-11-05
 
