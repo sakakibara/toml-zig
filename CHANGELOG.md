@@ -6,12 +6,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-18
+
 ### Added
 
 - `encodeKey(w, path, options)` writes one key path, quoting only the
   segments that need it.
 - `encodeInline(w, value, options)` writes one value in inline form;
   `options.sort_keys` sorts keys at every depth.
+
+### Changed
+
+- **BREAKING:** a `Document` setter adding the first top-level key under a
+  name that is an existing table, such as `setLiteral("t", "9")` on
+  `[t]\na = 1`, now fails with `TomlParseError`; it used to write `t.t`
+  inside that table. This ships in a patch because the old behaviour
+  silently changed a key the caller did not name.
 
 ### Fixed
 
@@ -360,7 +370,8 @@ hand-rolled fast-path decimal integer parser (`parseDecFast`), and
 inlined parser primitives (`peek`, `peekAt`, `advance`, `match`,
 `eof`).
 
-[Unreleased]: https://github.com/sakakibara/toml-zig/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/sakakibara/toml-zig/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/sakakibara/toml-zig/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/sakakibara/toml-zig/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/sakakibara/toml-zig/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/sakakibara/toml-zig/compare/v0.4.0...v0.5.0

@@ -63,7 +63,7 @@ exe.root_module.addImport("toml", toml.module("toml"));
 
   | Using Zig | Pin |
   | --- | --- |
-  | 0.16 | `v0.6.0` (`zig fetch --save git+https://github.com/sakakibara/toml-zig#v0.6.0`) |
+  | 0.16 | `v0.6.1` (`zig fetch --save git+https://github.com/sakakibara/toml-zig#v0.6.1`) |
 
 - **Versioning:** semantic versioning. Before 1.0, a minor release (0.y.0)
   may break and a patch (0.y.z) never does. Breaking changes are marked
