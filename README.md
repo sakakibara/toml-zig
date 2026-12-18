@@ -37,7 +37,7 @@ dates are in the
 [Compatibility section on main](https://github.com/sakakibara/toml-zig#compatibility).
 
 ```sh
-zig fetch --save git+https://github.com/sakakibara/toml-zig
+zig fetch --save git+https://github.com/sakakibara/toml-zig#v0.6.1
 ```
 
 In `build.zig`:
